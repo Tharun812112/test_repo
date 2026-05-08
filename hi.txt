@@ -1,0 +1,1038 @@
+"""
+Complete Production-Ready Training Script for Audio-Image VQA with Prosody Detection
+NO TEXT ENCODER - Uses only audio prosody (intonation) and image inputs
+Question type classification based on acoustic features (rising vs falling tone)
+"""
+
+import os
+import re
+import json
+import time
+import math
+import random
+import warnings
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import librosa
+from PIL import Image
+from sklearn.model_selection import train_test_split
+from sklearn.utils.class_weight import compute_class_weight
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import torchvision.transforms as T
+
+warnings.filterwarnings('ignore')
+
+# ============================================================================
+# CONFIGURATION - EDIT THESE PATHS
+# ============================================================================
+CSV_IN = "/content/drive/MyDrive/GENAI-ZOOM/audio_image_vqa3/cleaned_data.csv"  # Contains: img_id, audio_filename, question_type, answer
+JSON_IN = "/content/drive/MyDrive/GENAI-ZOOM/audio_image_vqa3/cleaned_ans2id.json"  # Answer vocabulary (ans2id, id2ans)
+IMAGE_DIR = "/content/drive/MyDrive/GENAI-ZOOM/filtered_images_final_stepwise-20250731T145212Z-1-001/filtered_images_final_stepwise"  # Contains {img_id}.jpg files
+AUDIO_DIR = "/content/drive/MyDrive/GENAI-ZOOM/train"  # Contains {audio_filename}.wav files
+SAVE_DIR = "/content/drive/MyDrive/GENAI-ZOOM/audio_image_vqa3"  # Output directory for checkpoints and results
+
+# Model Hyperparameters
+IMG_SIZE = 224
+AUDIO_SR = 16000
+MAX_AUDIO_SEC = 4
+EMB = 256  # Embedding dimension
+
+# Training Hyperparameters
+BATCH = 16
+EPOCHS = 300
+LR = 3e-4
+WEIGHT_DECAY = 1e-4
+DROPOUT = 0.2
+VAL_SPLIT = 0.15
+PATIENCE = 25
+QTYPE_LOSS_WEIGHT = 3.0
+GRAD_CLIP = 1.0
+RESUME = True
+SEED = 42
+PRINT_EVERY = 50
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ============================================================================
+# SEED EVERYTHING
+# ============================================================================
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+seed_everything(SEED)
+
+# ============================================================================
+# UTILITY CLASSES
+# ============================================================================
+class AverageMeter:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.val = 0
+        self.avg = 0
+        self.sum = 0
+        self.count = 0
+
+    def update(self, val, n=1):
+        self.val = val
+        self.sum += val * n
+        self.count += n
+        self.avg = self.sum / self.count
+
+# ============================================================================
+# LOAD PREPROCESSED DATA AND VOCABULARY
+# ============================================================================
+print("\n" + "="*80)
+print("LOADING PREPROCESSED DATA")
+print("="*80)
+
+print(f"[INFO] Loading CSV from: {CSV_IN}")
+df = pd.read_csv(CSV_IN).fillna("")
+print(f"[INFO] Dataset rows: {len(df)}")
+
+print(f"[INFO] Loading answer vocabulary from: {JSON_IN}")
+with open(JSON_IN, "r") as f:
+    vocab_data = json.load(f)
+    ans2id = vocab_data["ans2id"]
+    id2ans = {int(k): v for k, v in vocab_data["id2ans"].items()}
+
+print(f"[INFO] Answer vocabulary size: {len(ans2id)}")
+print(f"[INFO] Device: {DEVICE}")
+
+# Verify required columns
+required_cols = ["image_path", "audio_path", "label_binary", "label_multi", "qtype_label", "is_yesno_row"]
+for col in required_cols:
+    if col not in df.columns:
+        raise ValueError(f"CSV missing required column: {col}")
+
+print(f"[INFO] Yes/No questions: {df['is_yesno_row'].sum()}")
+print(f"[INFO] Descriptive questions: {(~df['is_yesno_row']).sum()}")
+
+# Compute class weights for question type loss
+qtype_labels_arr = df["qtype_label"].values
+if len(np.unique(qtype_labels_arr)) > 1:
+    qtype_class_weights = compute_class_weight('balanced', classes=np.unique(qtype_labels_arr), y=qtype_labels_arr)
+    qtype_class_weights = torch.FloatTensor(qtype_class_weights).to(DEVICE)
+    print(f"[INFO] Question type class weights: {qtype_class_weights.cpu().numpy()}")
+else:
+    qtype_class_weights = torch.ones(2).to(DEVICE)
+
+# ============================================================================
+# DATASET CLASS
+# ============================================================================
+print("\n" + "="*80)
+print("CREATING DATASET")
+print("="*80)
+
+class AudioImageVQADataset(Dataset):
+    """Dataset for Audio-Image VQA (NO TEXT ENCODER)"""
+
+    def __init__(self, df, transform=None, audio_sr=AUDIO_SR):
+        self.df = df.reset_index(drop=True)
+        self.transform = transform
+        self.audio_sr = audio_sr
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        # Load image
+        try:
+            img = Image.open(row["image_path"]).convert("RGB")
+            if self.transform is not None:
+                img = self.transform(img)
+            else:
+                img = T.ToTensor()(img)
+        except Exception as e:
+            print(f"[ERROR] Failed to load image {row['image_path']}: {e}")
+            img = torch.zeros(3, IMG_SIZE, IMG_SIZE)
+
+        # Load audio (variable length - no padding here)
+        audio = np.array([], dtype=np.float32)
+        has_audio = False
+
+        audio_path = row["audio_path"]
+        if audio_path and os.path.exists(audio_path):
+            try:
+                wav, _ = librosa.load(audio_path, sr=self.audio_sr)
+                # Normalize to [-1, 1]
+                if len(wav) > 0:
+                    max_val = np.max(np.abs(wav))
+                    if max_val > 0:
+                        wav = wav / max_val
+                    audio = wav.astype(np.float32)
+                    has_audio = True
+            except Exception as e:
+                print(f"[ERROR] Failed to load audio {audio_path}: {e}")
+
+        # Get labels
+        label_binary = int(row["label_binary"]) if row["label_binary"] >= 0 else -1
+        label_multi = int(row["label_multi"]) if row["label_multi"] >= 0 else -1
+        qtype_label = int(row["qtype_label"])
+
+        return img, audio, label_binary, label_multi, qtype_label, has_audio
+
+def collate_batch(batch):
+    """Custom collate function with dynamic audio padding per batch"""
+    imgs, audios, lbs_bin, lbs_multi, qtype_labels, has_audios = zip(*batch)
+
+    # Stack images
+    imgs = torch.stack([i for i in imgs], dim=0)
+
+    # Dynamic audio padding to max length in current batch
+    audio_lengths = [len(a) if len(a) > 0 else 0 for a in audios]
+    max_audio_len = max(audio_lengths) if max(audio_lengths) > 0 else 1
+
+    # Pad all audios to max_audio_len
+    audio_tensor = torch.zeros(len(audios), 1, max_audio_len, dtype=torch.float32)
+    audio_lens = torch.zeros(len(audios), dtype=torch.long)
+
+    for i, audio in enumerate(audios):
+        if len(audio) > 0:
+            audio_len = min(len(audio), max_audio_len)
+            audio_tensor[i, 0, :audio_len] = torch.from_numpy(audio[:audio_len])
+            audio_lens[i] = audio_len
+
+    # Convert labels to tensors
+    lbs_bin = torch.tensor(lbs_bin, dtype=torch.long)
+    lbs_multi = torch.tensor(lbs_multi, dtype=torch.long)
+    qtype_labels = torch.tensor(qtype_labels, dtype=torch.long)
+    has_audios = torch.tensor(has_audios, dtype=torch.bool)
+
+    return imgs, audio_tensor, audio_lens, lbs_bin, lbs_multi, qtype_labels, has_audios
+
+# ============================================================================
+# MODEL ARCHITECTURE
+# ============================================================================
+print("\n" + "="*80)
+print("BUILDING MODEL ARCHITECTURE")
+print("="*80)
+
+class ResNetBlock(nn.Module):
+    """Basic ResNet block"""
+    def __init__(self, in_ch, out_ch, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, stride, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_ch)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, 1, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_ch)
+
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_ch != out_ch:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_ch, out_ch, 1, stride, bias=False),
+                nn.BatchNorm2d(out_ch)
+            )
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out += self.shortcut(x)
+        return F.relu(out)
+
+class ImageEncoder(nn.Module):
+    """Lightweight ResNet-style image encoder"""
+    def __init__(self, out_dim=EMB):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 32, 7, 2, 3, bias=False)
+        self.bn1 = nn.BatchNorm2d(32)
+        self.pool = nn.MaxPool2d(3, 2, 1)
+
+        self.layer1 = self._make_layer(32, 32, 2, 1)
+        self.layer2 = self._make_layer(32, 64, 2, 2)
+        self.layer3 = self._make_layer(64, 128, 2, 2)
+
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(128, out_dim)
+
+    def _make_layer(self, in_ch, out_ch, num_blocks, stride):
+        layers = [ResNetBlock(in_ch, out_ch, stride)]
+        for _ in range(1, num_blocks):
+            layers.append(ResNetBlock(out_ch, out_ch, 1))
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        x = F.relu(self.bn1(self.conv1(x)))
+        x = self.pool(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        return self.fc(x)
+
+class AudioEncoder(nn.Module):
+    def __init__(self, out_dim=EMB):
+        super().__init__()
+        # Conv layers to extract spectral features
+        self.conv1 = nn.Conv1d(1, 128, kernel_size=10, stride=5, padding=3)
+        self.bn1 = nn.BatchNorm1d(128)
+        self.conv2 = nn.Conv1d(128, 256, kernel_size=8, stride=4, padding=2)
+        self.bn2 = nn.BatchNorm1d(256)
+        self.conv3 = nn.Conv1d(256, 256, kernel_size=4, stride=2, padding=1)
+        self.bn3 = nn.BatchNorm1d(256)
+
+        # Project to embedding dimension
+        self.proj = nn.Linear(256, out_dim)
+
+        # Transformer for temporal modeling (captures prosody patterns)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=out_dim,
+            nhead=4,
+            dim_feedforward=out_dim * 2,
+            dropout=DROPOUT,
+            batch_first=True
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=2)
+
+        # Learnable positional encoding
+        self.pos_embedding = nn.Parameter(torch.randn(1, 1000, out_dim))
+
+    def forward(self, audio, lengths):
+        B = audio.size(0)
+        if audio.size(-1) == 0:
+            return torch.zeros(B, EMB, device=audio.device)
+
+        # Extract conv features
+        x = F.gelu(self.bn1(self.conv1(audio)))
+        x = F.gelu(self.bn2(self.conv2(x)))
+        x = F.gelu(self.bn3(self.conv3(x)))  # (B, 256, L)
+
+        # Transpose to (B, L, 256)
+        x = x.permute(0, 2, 1)
+
+        # Project to embedding dimension
+        x = self.proj(x)  # (B, L, out_dim)
+
+        # Add positional encoding
+        L = x.size(1)
+        if L > self.pos_embedding.size(1):
+            # Interpolate if sequence is too long
+            pos = F.interpolate(
+                self.pos_embedding.permute(0, 2, 1),
+                size=L,
+                mode='linear',
+                align_corners=False
+            ).permute(0, 2, 1)
+        else:
+            pos = self.pos_embedding[:, :L, :]
+
+        x = x + pos
+
+        # Apply transformer (models temporal patterns for prosody)
+        x = self.transformer(x)
+
+        # Masked mean pooling using actual lengths
+        in_len = audio.size(-1)
+        ratio = L / max(1, in_len)
+        valid_lens = (lengths.float() * ratio).long().clamp(min=1, max=L)
+
+        mask = torch.arange(L, device=x.device).unsqueeze(0) < valid_lens.unsqueeze(1)
+        mask = mask.unsqueeze(-1).float()  # (B, L, 1)
+
+        pooled = (x * mask).sum(1) / mask.sum(1).clamp_min(1.0)
+
+        return pooled
+
+class QuestionTypeClassifier(nn.Module):
+    """
+    Question type classifier using ONLY audio embeddings
+    Detects prosody patterns (rising vs falling intonation) from acoustic features
+    """
+    def __init__(self, in_dim=EMB, hidden=128):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.BatchNorm1d(hidden),
+            nn.ReLU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(hidden, hidden // 2),
+            nn.BatchNorm1d(hidden // 2),
+            nn.ReLU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(hidden // 2, 2)  # Binary: 0=descriptive, 1=yes/no
+        )
+
+    def forward(self, audio_emb):
+        """
+        Args:
+            audio_emb: (B, EMB) audio embeddings
+        Returns:
+            logits: (B, 2) question type logits
+        """
+        return self.mlp(audio_emb)
+
+class TwoHeadAnswerClassifier(nn.Module):
+    """Two-headed answer classifier: binary (yes/no) + multiclass"""
+    def __init__(self, in_dim=EMB*2, hidden=512, num_multi=10):
+        super().__init__()
+        # Shared projection
+        self.shared = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.BatchNorm1d(hidden),
+            nn.ReLU(),
+            nn.Dropout(DROPOUT)
+        )
+
+        # Binary head (yes/no)
+        self.binary_head = nn.Sequential(
+            nn.Linear(hidden, hidden // 2),
+            nn.BatchNorm1d(hidden // 2),
+            nn.ReLU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(hidden // 2, 1)
+        )
+
+        # Multiclass head
+        self.multi_head = nn.Sequential(
+            nn.Linear(hidden, hidden // 2),
+            nn.BatchNorm1d(hidden // 2),
+            nn.ReLU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(hidden // 2, num_multi)
+        )
+
+    def forward(self, img_emb, audio_emb):
+        """
+        Args:
+            img_emb: (B, EMB) image embeddings
+            audio_emb: (B, EMB) audio embeddings
+        Returns:
+            binary_logits: (B,) yes/no logits
+            multi_logits: (B, num_multi) multiclass logits
+        """
+        x = torch.cat([img_emb, audio_emb], dim=1)
+        h = self.shared(x)
+
+        binary_logits = self.binary_head(h).squeeze(1)
+        multi_logits = self.multi_head(h)
+
+        return binary_logits, multi_logits
+
+class AudioImageVQAModel(nn.Module):
+    """Complete Audio-Image VQA Model (NO TEXT ENCODER)"""
+    def __init__(self, num_multi):
+        super().__init__()
+        self.image_encoder = ImageEncoder(out_dim=EMB)
+        self.audio_encoder = AudioEncoder(out_dim=EMB)
+        self.qtype_classifier = QuestionTypeClassifier(in_dim=EMB, hidden=128)
+        self.answer_classifier = TwoHeadAnswerClassifier(
+            in_dim=EMB*2,
+            hidden=512,
+            num_multi=num_multi
+        )
+
+    def forward(self, imgs, audios, audio_lens):
+        """
+        Args:
+            imgs: (B, 3, H, W)
+            audios: (B, 1, T)
+            audio_lens: (B,)
+        Returns:
+            binary_logits: (B,) yes/no logits
+            multi_logits: (B, num_multi) multiclass logits
+            qtype_logits: (B, 2) question type logits
+            img_emb: (B, EMB) image embeddings
+            audio_emb: (B, EMB) audio embeddings
+        """
+        # Extract embeddings
+        img_emb = self.image_encoder(imgs)
+        audio_emb = self.audio_encoder(audios, audio_lens)
+
+        # Question type classification (from audio prosody only)
+        qtype_logits = self.qtype_classifier(audio_emb)
+
+        # Answer classification
+        binary_logits, multi_logits = self.answer_classifier(img_emb, audio_emb)
+
+        return binary_logits, multi_logits, qtype_logits, img_emb, audio_emb
+
+# ============================================================================
+# DATA LOADING
+# ============================================================================
+print("\n" + "="*80)
+print("CREATING DATA LOADERS")
+print("="*80)
+
+# Data transforms
+train_transform = T.Compose([
+    T.Resize((256, 256)),
+    T.RandomResizedCrop(IMG_SIZE),
+    T.RandomHorizontalFlip(),
+    T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
+    T.ToTensor(),
+    T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+val_transform = T.Compose([
+    T.Resize((IMG_SIZE, IMG_SIZE)),
+    T.ToTensor(),
+    T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+# Train/val split with stratification
+stratify_key = df["label_multi"].apply(lambda x: str(x) if x >= 0 else "YESNO")
+class_counts = stratify_key.value_counts()
+single_sample_classes = class_counts[class_counts < 2]
+
+if len(single_sample_classes) > 0:
+    print(f"[WARNING] Found {len(single_sample_classes)} classes with <2 samples. Using random split.")
+    indices = list(range(len(df)))
+    train_idx, val_idx = train_test_split(indices, test_size=VAL_SPLIT, random_state=SEED)
+else:
+    indices = list(range(len(df)))
+    train_idx, val_idx = train_test_split(
+        indices,
+        test_size=VAL_SPLIT,
+        random_state=SEED,
+        stratify=stratify_key
+    )
+
+print(f"[INFO] Train samples: {len(train_idx)}")
+print(f"[INFO] Validation samples: {len(val_idx)}")
+
+# Create datasets
+train_dataset = AudioImageVQADataset(
+    df.iloc[train_idx].reset_index(drop=True),
+    transform=train_transform
+)
+val_dataset = AudioImageVQADataset(
+    df.iloc[val_idx].reset_index(drop=True),
+    transform=val_transform
+)
+
+# Create dataloaders
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH,
+    shuffle=True,
+    collate_fn=collate_batch,
+    num_workers=4,
+    pin_memory=True
+)
+
+val_loader = DataLoader(
+    val_dataset,
+    batch_size=BATCH,
+    shuffle=False,
+    collate_fn=collate_batch,
+    num_workers=2,
+    pin_memory=True
+)
+
+print(f"[INFO] Train batches: {len(train_loader)}")
+print(f"[INFO] Validation batches: {len(val_loader)}")
+
+# ============================================================================
+# INITIALIZE MODEL AND TRAINING COMPONENTS
+# ============================================================================
+print("\n" + "="*80)
+print("INITIALIZING MODEL AND TRAINING COMPONENTS")
+print("="*80)
+
+# Initialize model
+model = AudioImageVQAModel(num_multi=len(ans2id)).to(DEVICE)
+
+# Count parameters
+total_params = sum(p.numel() for p in model.parameters())
+trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(f"[INFO] Total parameters: {total_params:,}")
+print(f"[INFO] Trainable parameters: {trainable_params:,}")
+
+# Optimizer and scheduler
+optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
+
+# Loss functions
+bce_loss = nn.BCEWithLogitsLoss()
+ce_loss = nn.CrossEntropyLoss()
+qtype_loss_fn = nn.CrossEntropyLoss(weight=qtype_class_weights)
+
+# Mixed precision scaler
+scaler = torch.cuda.amp.GradScaler(enabled=(DEVICE.type == "cuda"))
+
+# Training state
+start_epoch = 1
+best_val_acc = 0.0
+patience_counter = 0
+training_history = {
+    "train_loss": [],
+    "train_binary_acc": [],
+    "train_multi_acc": [],
+    "train_qtype_acc": [],
+    "train_combined_acc": [],
+    "val_loss": [],
+    "val_binary_acc": [],
+    "val_multi_acc": [],
+    "val_qtype_acc": [],
+    "val_combined_acc": []
+}
+
+# ============================================================================
+# RESUME FROM CHECKPOINT
+# ============================================================================
+print("\n" + "="*80)
+print("CHECKING FOR EXISTING CHECKPOINT")
+print("="*80)
+
+last_checkpoint_path = os.path.join(SAVE_DIR, "last_checkpoint.pth")
+if RESUME and os.path.exists(last_checkpoint_path):
+    print(f"[INFO] Loading checkpoint from: {last_checkpoint_path}")
+    checkpoint = torch.load(last_checkpoint_path, map_location=DEVICE)
+
+    model.load_state_dict(checkpoint["model_state_dict"])
+    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+    start_epoch = checkpoint["epoch"] + 1
+    best_val_acc = checkpoint.get("best_val_acc", 0.0)
+    patience_counter = checkpoint.get("patience_counter", 0)
+    training_history = checkpoint.get("training_history", training_history)
+
+    print(f"[INFO] ✓ Resumed from epoch {checkpoint['epoch']}")
+    print(f"[INFO] Best validation accuracy: {best_val_acc:.4f}")
+    print(f"[INFO] Starting from epoch {start_epoch}")
+else:
+    print("[INFO] No checkpoint found. Starting from scratch.")
+
+# Save configuration
+config = {
+    "img_size": IMG_SIZE,
+    "audio_sr": AUDIO_SR,
+    "max_audio_sec": MAX_AUDIO_SEC,
+    "emb_dim": EMB,
+    "batch_size": BATCH,
+    "epochs": EPOCHS,
+    "learning_rate": LR,
+    "weight_decay": WEIGHT_DECAY,
+    "dropout": DROPOUT,
+    "val_split": VAL_SPLIT,
+    "patience": PATIENCE,
+    "qtype_loss_weight": QTYPE_LOSS_WEIGHT,
+    "grad_clip": GRAD_CLIP,
+    "seed": SEED,
+    "num_classes": len(ans2id),
+    "total_params": total_params,
+    "trainable_params": trainable_params
+}
+
+# ============================================================================
+# TRAINING LOOP
+# ============================================================================
+print("\n" + "="*80)
+print("STARTING TRAINING")
+print("="*80)
+
+for epoch in range(start_epoch, EPOCHS + 1):
+    print(f"\n{'='*80}")
+    print(f"EPOCH {epoch}/{EPOCHS}")
+    print(f"{'='*80}")
+
+    # Training phase
+    model.train()
+
+    train_loss_meter = AverageMeter()
+    train_binary_loss_meter = AverageMeter()
+    train_multi_loss_meter = AverageMeter()
+    train_qtype_loss_meter = AverageMeter()
+
+    train_binary_correct = 0
+    train_binary_total = 0
+    train_multi_correct = 0
+    train_multi_total = 0
+    train_qtype_correct = 0
+    train_qtype_total = 0
+
+    epoch_start_time = time.time()
+
+    for batch_idx, batch in enumerate(train_loader, 1):
+        imgs, audios, audio_lens, lbs_bin, lbs_multi, qtype_labels, has_audios = batch
+
+        # Move to device
+        imgs = imgs.to(DEVICE)
+        audios = audios.to(DEVICE)
+        audio_lens = audio_lens.to(DEVICE)
+        lbs_bin = lbs_bin.to(DEVICE)
+        lbs_multi = lbs_multi.to(DEVICE)
+        qtype_labels = qtype_labels.to(DEVICE)
+        has_audios = has_audios.to(DEVICE)
+
+        optimizer.zero_grad()
+
+        # Forward pass with mixed precision
+        with torch.cuda.amp.autocast(enabled=(DEVICE.type == "cuda")):
+            binary_logits, multi_logits, qtype_logits, img_emb, audio_emb = model(
+                imgs, audios, audio_lens
+            )
+
+            # Question type loss (always compute for all samples)
+            loss_qtype = qtype_loss_fn(qtype_logits, qtype_labels)
+
+            # Answer losses (only for valid labels)
+            mask_binary = (lbs_bin >= 0)
+            mask_multi = (lbs_multi >= 0)
+
+            loss_binary = torch.tensor(0.0, device=DEVICE)
+            loss_multi = torch.tensor(0.0, device=DEVICE)
+
+            if mask_binary.any():
+                loss_binary = bce_loss(
+                    binary_logits[mask_binary],
+                    lbs_bin[mask_binary].float()
+                )
+
+            if mask_multi.any():
+                loss_multi = ce_loss(
+                    multi_logits[mask_multi],
+                    lbs_multi[mask_multi]
+                )
+
+            # Total loss with weighted question type loss
+            total_loss = loss_binary + loss_multi + QTYPE_LOSS_WEIGHT * loss_qtype
+
+        # Backward pass
+        scaler.scale(total_loss).backward()
+
+        # Gradient clipping
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+
+        scaler.step(optimizer)
+        scaler.update()
+
+        # Update metrics
+        batch_size = imgs.size(0)
+        train_loss_meter.update(total_loss.item(), batch_size)
+        train_binary_loss_meter.update(loss_binary.item(), batch_size)
+        train_multi_loss_meter.update(loss_multi.item(), batch_size)
+        train_qtype_loss_meter.update(loss_qtype.item(), batch_size)
+
+        # Accuracy calculations
+        with torch.no_grad():
+            # Binary accuracy
+            if mask_binary.any():
+                preds_binary = (torch.sigmoid(binary_logits[mask_binary]) > 0.5).long()
+                train_binary_correct += (preds_binary == lbs_bin[mask_binary]).sum().item()
+                train_binary_total += mask_binary.sum().item()
+
+            # Multiclass accuracy
+            if mask_multi.any():
+                preds_multi = multi_logits[mask_multi].argmax(1)
+                train_multi_correct += (preds_multi == lbs_multi[mask_multi]).sum().item()
+                train_multi_total += mask_multi.sum().item()
+
+            # Question type accuracy
+            preds_qtype = qtype_logits.argmax(1)
+            train_qtype_correct += (preds_qtype == qtype_labels).sum().item()
+            train_qtype_total += qtype_labels.size(0)
+
+        # Print progress
+        if batch_idx % PRINT_EVERY == 0:
+            current_lr = optimizer.param_groups[0]['lr']
+            print(f"  Batch [{batch_idx}/{len(train_loader)}] "
+                  f"Loss: {total_loss.item():.4f} | "
+                  f"Binary: {loss_binary.item():.4f} | "
+                  f"Multi: {loss_multi.item():.4f} | "
+                  f"QType: {loss_qtype.item():.4f} | "
+                  f"LR: {current_lr:.6f}")
+
+    # Calculate epoch training metrics
+    train_loss_avg = train_loss_meter.avg
+    train_binary_acc = train_binary_correct / max(1, train_binary_total)
+    train_multi_acc = train_multi_correct / max(1, train_multi_total)
+    train_qtype_acc = train_qtype_correct / max(1, train_qtype_total)
+    train_combined_acc = (train_binary_correct + train_multi_correct) / max(1, train_binary_total + train_multi_total)
+
+    epoch_time = time.time() - epoch_start_time
+
+    # ========================================================================
+    # VALIDATION PHASE
+    # ========================================================================
+    model.eval()
+
+    val_loss_meter = AverageMeter()
+    val_binary_loss_meter = AverageMeter()
+    val_multi_loss_meter = AverageMeter()
+    val_qtype_loss_meter = AverageMeter()
+
+    val_binary_correct = 0
+    val_binary_total = 0
+    val_multi_correct = 0
+    val_multi_total = 0
+    val_qtype_correct = 0
+    val_qtype_total = 0
+
+    with torch.no_grad():
+        for batch in val_loader:
+            imgs, audios, audio_lens, lbs_bin, lbs_multi, qtype_labels, has_audios = batch
+
+            # Move to device
+            imgs = imgs.to(DEVICE)
+            audios = audios.to(DEVICE)
+            audio_lens = audio_lens.to(DEVICE)
+            lbs_bin = lbs_bin.to(DEVICE)
+            lbs_multi = lbs_multi.to(DEVICE)
+            qtype_labels = qtype_labels.to(DEVICE)
+            has_audios = has_audios.to(DEVICE)
+
+            # Forward pass
+            binary_logits, multi_logits, qtype_logits, img_emb, audio_emb = model(
+                imgs, audios, audio_lens
+            )
+
+            # Question type loss
+            loss_qtype = qtype_loss_fn(qtype_logits, qtype_labels)
+
+            # Answer losses
+            mask_binary = (lbs_bin >= 0)
+            mask_multi = (lbs_multi >= 0)
+
+            loss_binary = torch.tensor(0.0, device=DEVICE)
+            loss_multi = torch.tensor(0.0, device=DEVICE)
+
+            if mask_binary.any():
+                loss_binary = bce_loss(
+                    binary_logits[mask_binary],
+                    lbs_bin[mask_binary].float()
+                )
+                preds_binary = (torch.sigmoid(binary_logits[mask_binary]) > 0.5).long()
+                val_binary_correct += (preds_binary == lbs_bin[mask_binary]).sum().item()
+                val_binary_total += mask_binary.sum().item()
+
+            if mask_multi.any():
+                loss_multi = ce_loss(
+                    multi_logits[mask_multi],
+                    lbs_multi[mask_multi]
+                )
+                preds_multi = multi_logits[mask_multi].argmax(1)
+                val_multi_correct += (preds_multi == lbs_multi[mask_multi]).sum().item()
+                val_multi_total += mask_multi.sum().item()
+
+            total_loss = loss_binary + loss_multi + QTYPE_LOSS_WEIGHT * loss_qtype
+
+            # Update meters
+            batch_size = imgs.size(0)
+            val_loss_meter.update(total_loss.item(), batch_size)
+            val_binary_loss_meter.update(loss_binary.item(), batch_size)
+            val_multi_loss_meter.update(loss_multi.item(), batch_size)
+            val_qtype_loss_meter.update(loss_qtype.item(), batch_size)
+
+            # Question type accuracy
+            preds_qtype = qtype_logits.argmax(1)
+            val_qtype_correct += (preds_qtype == qtype_labels).sum().item()
+            val_qtype_total += qtype_labels.size(0)
+
+    # Calculate validation metrics
+    val_loss_avg = val_loss_meter.avg
+    val_binary_acc = val_binary_correct / max(1, val_binary_total)
+    val_multi_acc = val_multi_correct / max(1, val_multi_total)
+    val_qtype_acc = val_qtype_correct / max(1, val_qtype_total)
+    val_combined_acc = (val_binary_correct + val_multi_correct) / max(1, val_binary_total + val_multi_total)
+
+    # Update learning rate
+    scheduler.step()
+
+    # ========================================================================
+    # PRINT EPOCH SUMMARY
+    # ========================================================================
+    print(f"\n{'-'*80}")
+    print(f"EPOCH {epoch} SUMMARY (Time: {epoch_time:.2f}s)")
+    print(f"{'-'*80}")
+    print(f"TRAINING:")
+    print(f"  Total Loss: {train_loss_avg:.4f}")
+    print(f"  Binary Loss: {train_binary_loss_meter.avg:.4f} | Acc: {train_binary_acc:.4f} ({train_binary_correct}/{train_binary_total})")
+    print(f"  Multi Loss:  {train_multi_loss_meter.avg:.4f} | Acc: {train_multi_acc:.4f} ({train_multi_correct}/{train_multi_total})")
+    print(f"  QType Loss:  {train_qtype_loss_meter.avg:.4f} | Acc: {train_qtype_acc:.4f} ({train_qtype_correct}/{train_qtype_total})")
+    print(f"  Combined Acc: {train_combined_acc:.4f}")
+    print(f"\nVALIDATION:")
+    print(f"  Total Loss: {val_loss_avg:.4f}")
+    print(f"  Binary Loss: {val_binary_loss_meter.avg:.4f} | Acc: {val_binary_acc:.4f} ({val_binary_correct}/{val_binary_total})")
+    print(f"  Multi Loss:  {val_multi_loss_meter.avg:.4f} | Acc: {val_multi_acc:.4f} ({val_multi_correct}/{val_multi_total})")
+    print(f"  QType Loss:  {val_qtype_loss_meter.avg:.4f} | Acc: {val_qtype_acc:.4f} ({val_qtype_correct}/{val_qtype_total})")
+    print(f"  Combined Acc: {val_combined_acc:.4f}")
+    print(f"{'-'*80}\n")
+
+    # Update history
+    training_history["train_loss"].append(train_loss_avg)
+    training_history["train_binary_acc"].append(train_binary_acc)
+    training_history["train_multi_acc"].append(train_multi_acc)
+    training_history["train_qtype_acc"].append(train_qtype_acc)
+    training_history["train_combined_acc"].append(train_combined_acc)
+    training_history["val_loss"].append(val_loss_avg)
+    training_history["val_binary_acc"].append(val_binary_acc)
+    training_history["val_multi_acc"].append(val_multi_acc)
+    training_history["val_qtype_acc"].append(val_qtype_acc)
+    training_history["val_combined_acc"].append(val_combined_acc)
+
+    # ========================================================================
+    # SAVE CHECKPOINTS
+    # ========================================================================
+
+    # Save last checkpoint
+    checkpoint = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "best_val_acc": best_val_acc,
+        "patience_counter": patience_counter,
+        "training_history": training_history,
+        "ans2id": ans2id,
+        "id2ans": id2ans,
+        "config": config
+    }
+
+    torch.save(checkpoint, last_checkpoint_path)
+
+    # Save periodic checkpoint
+    if epoch % 5 == 0:
+        periodic_path = os.path.join(SAVE_DIR, f"checkpoint_epoch_{epoch}.pth")
+        torch.save(checkpoint, periodic_path)
+        print(f"[INFO] Saved periodic checkpoint: {periodic_path}")
+
+    # Save best model
+    if val_combined_acc > best_val_acc:
+        best_val_acc = val_combined_acc
+        patience_counter = 0
+
+        best_model_path = os.path.join(SAVE_DIR, "best_model.pth")
+        torch.save(checkpoint, best_model_path)
+        print(f"[INFO] ✓ New best model saved! Val Combined Acc: {best_val_acc:.4f}")
+    else:
+        patience_counter += 1
+        print(f"[INFO] No improvement. Patience: {patience_counter}/{PATIENCE}")
+
+    # Early stopping
+    if patience_counter >= PATIENCE:
+        print(f"\n[INFO] Early stopping triggered after {epoch} epochs.")
+        break
+
+# ============================================================================
+# FINAL EVALUATION ON BEST MODEL
+# ============================================================================
+print("\n" + "="*80)
+print("FINAL EVALUATION ON BEST MODEL")
+print("="*80)
+
+# Load best model
+best_model_path = os.path.join(SAVE_DIR, "best_model.pth")
+if os.path.exists(best_model_path):
+    print(f"[INFO] Loading best model from: {best_model_path}")
+    checkpoint = torch.load(best_model_path, map_location=DEVICE)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    print(f"[INFO] Best model from epoch {checkpoint['epoch']}")
+else:
+    print("[WARNING] Best model not found. Using current model.")
+
+model.eval()
+
+final_binary_correct = 0
+final_binary_total = 0
+final_multi_correct = 0
+final_multi_total = 0
+final_qtype_correct = 0
+final_qtype_total = 0
+
+with torch.no_grad():
+    for batch in val_loader:
+        imgs, audios, audio_lens, lbs_bin, lbs_multi, qtype_labels, has_audios = batch
+
+        imgs = imgs.to(DEVICE)
+        audios = audios.to(DEVICE)
+        audio_lens = audio_lens.to(DEVICE)
+        lbs_bin = lbs_bin.to(DEVICE)
+        lbs_multi = lbs_multi.to(DEVICE)
+        qtype_labels = qtype_labels.to(DEVICE)
+
+        binary_logits, multi_logits, qtype_logits, img_emb, audio_emb = model(
+            imgs, audios, audio_lens
+        )
+
+        mask_binary = (lbs_bin >= 0)
+        mask_multi = (lbs_multi >= 0)
+
+        if mask_binary.any():
+            preds_binary = (torch.sigmoid(binary_logits[mask_binary]) > 0.5).long()
+            final_binary_correct += (preds_binary == lbs_bin[mask_binary]).sum().item()
+            final_binary_total += mask_binary.sum().item()
+
+        if mask_multi.any():
+            preds_multi = multi_logits[mask_multi].argmax(1)
+            final_multi_correct += (preds_multi == lbs_multi[mask_multi]).sum().item()
+            final_multi_total += mask_multi.sum().item()
+
+        preds_qtype = qtype_logits.argmax(1)
+        final_qtype_correct += (preds_qtype == qtype_labels).sum().item()
+        final_qtype_total += qtype_labels.size(0)
+
+final_binary_acc = final_binary_correct / max(1, final_binary_total)
+final_multi_acc = final_multi_correct / max(1, final_multi_total)
+final_qtype_acc = final_qtype_correct / max(1, final_qtype_total)
+final_combined_acc = (final_binary_correct + final_multi_correct) / max(1, final_binary_total + final_multi_total)
+
+print(f"\n{'='*80}")
+print("FINAL EVALUATION RESULTS")
+print(f"{'='*80}")
+print(f"Binary (Yes/No) Accuracy: {final_binary_acc:.4f} ({final_binary_correct}/{final_binary_total})")
+print(f"Multiclass Accuracy:      {final_multi_acc:.4f} ({final_multi_correct}/{final_multi_total})")
+print(f"Question Type Accuracy:   {final_qtype_acc:.4f} ({final_qtype_correct}/{final_qtype_total})")
+print(f"Combined Accuracy:        {final_combined_acc:.4f}")
+print(f"{'='*80}\n")
+
+# ============================================================================
+# SAVE TRAINING STATISTICS
+# ============================================================================
+print("\n" + "="*80)
+print("SAVING TRAINING STATISTICS")
+print("="*80)
+
+statistics = {
+    "config": config,
+    "training_history": training_history,
+    "final_results": {
+        "binary_accuracy": final_binary_acc,
+        "multiclass_accuracy": final_multi_acc,
+        "question_type_accuracy": final_qtype_acc,
+        "combined_accuracy": final_combined_acc,
+        "binary_samples": final_binary_total,
+        "multiclass_samples": final_multi_total,
+        "total_samples": final_binary_total + final_multi_total
+    },
+    "best_epoch": checkpoint.get("epoch", 0),
+    "best_val_combined_acc": best_val_acc
+}
+
+stats_path = os.path.join(SAVE_DIR, "training_statistics.json")
+with open(stats_path, "w") as f:
+    json.dump(statistics, f, indent=2)
+
+print(f"[INFO] Saved training statistics to: {stats_path}")
+
+# ============================================================================
+# TRAINING COMPLETE
+# ============================================================================
+print("\n" + "="*80)
+print("TRAINING COMPLETE!")
+print("="*80)
+print(f"\nOutput files saved in: {SAVE_DIR}")
+print(f"  - best_model.pth: Best model checkpoint")
+print(f"  - last_checkpoint.pth: Last checkpoint (for resuming)")
+print(f"  - checkpoint_epoch_X.pth: Periodic checkpoints")
+print(f"  - training_statistics.json: Complete training metrics")
+print(f"\nBest Combined Validation Accuracy: {best_val_acc:.4f}")
+print(f"Final Test Combined Accuracy: {final_combined_acc:.4f}")
+print(f"\n{'='*80}\n")
